@@ -1,0 +1,19 @@
+{
+  "runId": "convA_mxma7w1m",
+  "releaseIssueNumber": 14,
+  "forwardGate": {
+    "enabled": true,
+    "requireLinkedBlockerClosed": true,
+    "targetLabel": "status:ready",
+    "reviewLabel": "status:in-review",
+    "doneLabel": "status:done"
+  },
+  "regressionGuard": {
+    "enabled": true,
+    "riskLabel": "regression-risk",
+    "preserveDone": true
+  },
+  "criticalBugTriage": {
+    "enabled": false
+  }
+}
