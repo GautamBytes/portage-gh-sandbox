@@ -1,0 +1,39 @@
+{
+  "schemaVersion": "portage.github.rules.v1",
+  "runId": "gh_b0d040",
+  "workflowFile": ".github/workflows/portage-rules.yml",
+  "completionSemantics": {
+    "githubState": "closed",
+    "requiredStateReason": "completed",
+    "rejectedStateReasons": [
+      "not_planned",
+      "duplicate"
+    ],
+    "youtrackEquivalent": "State=Done"
+  },
+  "forwardGate": {
+    "enabled": true,
+    "requireLinkedBlockerClosed": true,
+    "targetLabel": "status:ready",
+    "reviewLabel": "status:in-review",
+    "doneLabel": "status:done"
+  },
+  "regressionGuard": {
+    "enabled": true,
+    "riskLabel": "regression-risk",
+    "preserveDone": true
+  },
+  "criticalBugTriage": {
+    "enabled": true,
+    "triggerLabels": [
+      "bug",
+      "p1"
+    ],
+    "mappedAssignee": "GautamBytes",
+    "assignedLabel": "triage:assigned",
+    "preserveExistingOwner": true,
+    "failClosedOnMissingMapping": true
+  },
+  "milestoneNumber": 5,
+  "releaseIssueNumber": 31
+}
