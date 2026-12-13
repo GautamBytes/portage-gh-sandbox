@@ -1,0 +1,210 @@
+name: Portage Native Workflow Rules
+
+on:
+  issues:
+    types: [opened, closed, reopened, labeled, unlabeled]
+
+permissions:
+  issues: write
+  contents: read
+
+concurrency:
+  group: portage-rules-eval
+  cancel-in-progress: false
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate Portage per-run rules natively
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          node <<'EOF'
+          const fs = require('node:fs');
+
+          const token = process.env.GH_TOKEN;
+          const repo = process.env.GITHUB_REPOSITORY;
+          const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+          const issue = event.issue;
+          const action = event.action;
+
+          if (!issue || !Array.isArray(issue.labels)) {
+            console.log('No issue payload; skipping.');
+            process.exit(0);
+          }
+
+          const runLabel = issue.labels
+            .map((l) => (typeof l === 'string' ? l : l.name))
+            .find((name) => /^run:[A-Za-z0-9_-]+$/.test(name));
+
+          if (!runLabel) {
+            console.log(`Issue #${issue.number} has no run:<id> label; skipping.`);
+            process.exit(0);
+          }
+
+          const runId = runLabel.slice(4);
+          const apiBase = `https://api.github.com/repos/${repo}`;
+          const headers = {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'portage-github-native-workflow'
+          };
+
+          async function gh(path, options = {}) {
+            const res = await fetch(`${apiBase}${path}`, {
+              ...options,
+              headers: {
+                ...headers,
+                ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+                ...(options.headers || {})
+              }
+            });
+            const text = await res.text();
+            let data = null;
+            try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+            return { ok: res.ok, status: res.status, data };
+          }
+
+          async function addLabels(issueNumber, labels) {
+            if (!labels.length) return;
+            const res = await gh(`/issues/${issueNumber}/labels`, {
+              method: 'POST',
+              body: JSON.stringify({ labels })
+            });
+            if (!res.ok) throw new Error(`addLabels #${issueNumber} failed: HTTP ${res.status} ${JSON.stringify(res.data)}`);
+          }
+
+          async function removeLabel(issueNumber, labelName) {
+            const res = await gh(`/issues/${issueNumber}/labels/${encodeURIComponent(labelName)}`, {
+              method: 'DELETE'
+            });
+            if (!res.ok && res.status !== 404) {
+              throw new Error(`removeLabel #${issueNumber} (${labelName}) failed: HTTP ${res.status}`);
+            }
+          }
+
+          async function main() {
+            const cfgRes = await gh(`/contents/.portage/runs/${encodeURIComponent(runId)}.json`, {
+              headers: { Accept: 'application/vnd.github.raw+json' }
+            });
+            if (cfgRes.status === 404) {
+              console.log(`Run config .portage/runs/${runId}.json not yet present; skipping.`);
+              return;
+            }
+            if (!cfgRes.ok) {
+              throw new Error(`Failed to fetch run config: HTTP ${cfgRes.status}`);
+            }
+            const cfg = typeof cfgRes.data === 'string' ? JSON.parse(cfgRes.data) : cfgRes.data;
+            console.log(`Loaded run ${runId} config on action=${action} issue=#${issue.number}`);
+
+            const changedNum = issue.number;
+            const forwardGate = cfg.forwardGate || { enabled: true };
+            const regressionGuard = cfg.regressionGuard || { enabled: false };
+            const triage = cfg.criticalBugTriage || { enabled: false };
+
+            // 1) Forward release gate + 2) Release regression guard (only on closed/reopened of real prerequisites)
+            if ((action === 'closed' || action === 'reopened') && cfg.releaseIssueNumber) {
+              const relNum = cfg.releaseIssueNumber;
+              const [relRes, subRes, blkRes] = await Promise.all([
+                gh(`/issues/${relNum}`),
+                gh(`/issues/${relNum}/sub-issues?per_page=100`),
+                gh(`/issues/${relNum}/blocked_by?per_page=100`)
+              ]);
+              if (!relRes.ok) throw new Error(`Failed reading release #${relNum}: HTTP ${relRes.status}`);
+              if (!subRes.ok) throw new Error(`Failed reading sub-issues #${relNum}: HTTP ${subRes.status}`);
+              if (!blkRes.ok) throw new Error(`Failed reading blocked_by #${relNum}: HTTP ${blkRes.status}`);
+
+              const releaseIssue = relRes.data;
+              const subIssues = Array.isArray(subRes.data) ? subRes.data : [];
+              const blockers = Array.isArray(blkRes.data) ? blkRes.data : [];
+              const requireBlocker = Boolean(forwardGate.requireLinkedBlockerClosed);
+
+              const isSubtask = subIssues.some((s) => s.number === changedNum);
+              const isBlocker = blockers.some((b) => b.number === changedNum);
+              const isRelevant = isSubtask || (requireBlocker && isBlocker);
+
+              if (!isRelevant) {
+                console.log(`Issue #${changedNum} is unrelated to release #${relNum} prerequisites; leaving release untouched.`);
+              } else {
+                const relLabels = new Set((releaseIssue.labels || []).map((l) => l.name));
+                const readyLabel = forwardGate.targetLabel || 'status:ready';
+                const reviewLabel = forwardGate.reviewLabel || 'status:in-review';
+                const doneLabel = forwardGate.doneLabel || 'status:done';
+                const riskLabel = regressionGuard.riskLabel || 'regression-risk';
+
+                const isShippedDone = releaseIssue.state === 'closed' || relLabels.has(doneLabel);
+                if (isShippedDone) {
+                  console.log(`Release #${relNum} is shipped Done; preserving Done state.`);
+                } else {
+                  const allSubtasksClosed = subIssues.length > 0 && subIssues.every((s) => s.state === 'closed');
+                  const allBlockersClosed = !requireBlocker || (blockers.length > 0 && blockers.every((b) => b.state === 'closed'));
+                  const prereqsMet = allSubtasksClosed && allBlockersClosed;
+
+                  if (forwardGate.enabled && prereqsMet && !relLabels.has(readyLabel)) {
+                    await removeLabel(relNum, reviewLabel);
+                    await removeLabel(relNum, riskLabel);
+                    await addLabels(relNum, [readyLabel]);
+                    console.log(`Release #${relNum} moved natively to ${readyLabel}.`);
+                  } else if (regressionGuard.enabled && !prereqsMet && relLabels.has(readyLabel)) {
+                    await removeLabel(relNum, readyLabel);
+                    await addLabels(relNum, [reviewLabel, riskLabel]);
+                    console.log(`Release #${relNum} regressed natively to ${reviewLabel} + ${riskLabel}.`);
+                  } else {
+                    console.log(`Release #${relNum} state unchanged (prereqsMet=${prereqsMet}, hasReady=${relLabels.has(readyLabel)}).`);
+                  }
+                }
+              }
+            }
+
+            // 3) Critical bug triage rule (independent rule family)
+            if (triage.enabled && (action === 'opened' || action === 'labeled' || action === 'reopened')) {
+              if (changedNum === cfg.releaseIssueNumber) {
+                return;
+              }
+              const freshRes = await gh(`/issues/${changedNum}`);
+              if (!freshRes.ok) throw new Error(`Failed reading triage candidate #${changedNum}: HTTP ${freshRes.status}`);
+              const candidate = freshRes.data;
+              if (candidate.state !== 'open') return;
+
+              const labelSet = new Set((candidate.labels || []).map((l) => String(l.name).toLowerCase()));
+              const requiredLabels = (triage.triggerLabels || ['bug', 'p1']).map((l) => String(l).toLowerCase());
+              const matches = requiredLabels.every((req) => labelSet.has(req));
+              if (!matches) {
+                console.log(`Issue #${changedNum} does not match critical bug labels (${requiredLabels.join('+')}).`);
+                return;
+              }
+
+              const mappedOwner = typeof triage.mappedAssignee === 'string' ? triage.mappedAssignee.trim() : '';
+              if (!mappedOwner) {
+                console.log(`Critical bug #${changedNum}: fail-closed (no valid mappedAssignee configured).`);
+                return;
+              }
+
+              const existingAssignees = Array.isArray(candidate.assignees) ? candidate.assignees.map((a) => a.login) : [];
+              if (existingAssignees.length > 0) {
+                console.log(`Critical bug #${changedNum}: preserving existing owner (${existingAssignees.join(', ')}).`);
+                return;
+              }
+
+              const assignRes = await gh(`/issues/${changedNum}/assignees`, {
+                method: 'POST',
+                body: JSON.stringify({ assignees: [mappedOwner] })
+              });
+              if (!assignRes.ok) {
+                throw new Error(`Failed assigning #${changedNum} to ${mappedOwner}: HTTP ${assignRes.status} ${JSON.stringify(assignRes.data)}`);
+              }
+              await addLabels(changedNum, [triage.assignedLabel || 'triage:assigned']);
+              console.log(`Critical bug #${changedNum} natively assigned to ${mappedOwner}.`);
+            }
+          }
+
+          main().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
